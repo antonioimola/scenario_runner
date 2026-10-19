@@ -51,6 +51,16 @@ FOLLOW_DECEL_FACTOR = 0.5
 # Deceleration assumed when the actor declares no max_deceleration, in m/s^2.
 DEFAULT_FOLLOW_DECELERATION = 10.0
 
+# The obstacle sensor is a straight ray, so in a curve it sees vehicles in the next lane.
+# A hit only counts within the actor's half width plus this margin of its next metres of path.
+OBSTACLE_PATH_MARGIN = 0.5
+OBSTACLE_PATH_LENGTH = 40.0
+
+# Max seconds to turn the body onto the next waypoint. The yaw rate scales with speed, so
+# without a cap a car creeping through a curve barely turns and drifts to the outside.
+# Inactive above ~5 m/s.
+MAX_ALIGN_TIME_S = 1.0
+
 
 class SimpleVehicleControl(BasicControl):
 
@@ -283,6 +293,49 @@ class SimpleVehicleControl(BasicControl):
 
         return offset_location
 
+    def _obstacle_in_path(self, other):
+        """
+        Whether the obstacle `other` overlaps the path the actor is about to drive.
+
+        Without upcoming waypoints the sensor's hit is kept.
+        """
+        upcoming = self._waypoints if self._waypoints else self._generated_waypoint_list
+        if not upcoming:
+            return True
+
+        here = CarlaDataProvider.get_location(self._actor)
+        path = [(here.x, here.y)]
+        length = 0.0
+        for transform in upcoming:
+            loc = self._offset_waypoint(transform)
+            length += math.hypot(loc.x - path[-1][0], loc.y - path[-1][1])
+            path.append((loc.x, loc.y))
+            if length > OBSTACLE_PATH_LENGTH:
+                break
+
+        # Footprint corners too, not just the centre: a car standing across the lane has its
+        # centre off the path. CarlaDataProvider.get_transform returns None for actors
+        # ScenarioRunner did not spawn (background traffic), so ask the actor directly.
+        other_transform = other.get_transform()
+        centre = other_transform.transform(other.bounding_box.location)
+        fwd = other_transform.get_forward_vector()
+        right = other_transform.get_right_vector()
+        ex, ey = other.bounding_box.extent.x, other.bounding_box.extent.y
+        probes = [(centre.x, centre.y)]
+        for sx, sy in ((1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1)):
+            probes.append((centre.x + sx * ex * fwd.x + sy * ey * right.x,
+                           centre.y + sx * ex * fwd.y + sy * ey * right.y))
+
+        reach = self._actor.bounding_box.extent.y + OBSTACLE_PATH_MARGIN
+        for px, py in probes:
+            for (x0, y0), (x1, y1) in zip(path, path[1:]):
+                dx, dy = x1 - x0, y1 - y0
+                seg = dx * dx + dy * dy
+                u = 0.0 if seg < 1e-9 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / seg))
+                if math.hypot(px - (x0 + u * dx), py - (y0 + u * dy)) <= reach:
+                    return True
+        return False
+
     def _set_new_velocity(self, next_location):
         """
         Calculate and set the new actor veloctiy given the current actor
@@ -321,7 +374,8 @@ class SimpleVehicleControl(BasicControl):
 
             # If distance is less than the proximity threshold, adapt velocity
             if (self._obstacle_distance < self._proximity_threshold and
-                    self._obstacle_actor is not None and self._obstacle_actor.is_alive):
+                    self._obstacle_actor is not None and self._obstacle_actor.is_alive and
+                    self._obstacle_in_path(self._obstacle_actor)):
                 current_speed_other = math.sqrt(
                     self._obstacle_actor.get_velocity().x**2 + self._obstacle_actor.get_velocity().y**2)
                 if current_speed_other < OBSTACLE_SPEED_DEADBAND:
@@ -414,7 +468,7 @@ class SimpleVehicleControl(BasicControl):
         if target_speed == 0:
             angular_velocity.z = 0
         else:
-            angular_velocity.z = delta_yaw / (direction_norm / target_speed)
+            angular_velocity.z = delta_yaw / max(min(direction_norm / target_speed, MAX_ALIGN_TIME_S), 1e-3)
         self._actor.set_target_angular_velocity(angular_velocity)
 
         self._last_update = current_time

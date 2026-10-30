@@ -468,7 +468,8 @@ class SimpleVehicleControl(BasicControl):
         if target_speed == 0:
             angular_velocity.z = 0
         else:
-            angular_velocity.z = delta_yaw / max(min(direction_norm / target_speed, MAX_ALIGN_TIME_S), 1e-3)
+            align_time = direction_norm / abs(target_speed)
+            angular_velocity.z = delta_yaw / max(min(align_time, MAX_ALIGN_TIME_S), 1e-3)
         self._actor.set_target_angular_velocity(angular_velocity)
 
         self._last_update = current_time

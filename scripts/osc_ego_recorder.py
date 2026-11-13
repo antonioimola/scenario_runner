@@ -1,7 +1,12 @@
 """
-FPV + BEV ego video recording for CARLA examples (ScenarioRunner external-control).
+Ego video recording for ScenarioRunner runs: 8 MP4s per scenario.
 
-Copy of ChatScene-main/safebench/agent/osc_ego_recorder.py for use from PythonAPI/examples.
+  CAM_FRONT, CAM_FRONT_LEFT, CAM_FRONT_RIGHT,   Bench2Drive's six-camera rig,
+  CAM_BACK, CAM_BACK_LEFT, CAM_BACK_RIGHT       exact (1600x900, B2D extrinsics/FOV)
+  THD                                           third-person chase camera
+  BEV                                           top-down, north-up, follows the ego
+
+Started from ChatScene-main/safebench/agent/osc_ego_recorder.py.
 """
 
 from __future__ import annotations
@@ -59,6 +64,7 @@ class AsyncFFmpegWriter:
         self.running = True
         self.n_queued = 0
         self.n_written = 0
+        self.n_padded = 0  # duplicate frames inserted by submit() to fill capture gaps
         self.blocked_seconds = 0.0
         self._frame_interval = 1.0 / fps
         self._start_wall = None
@@ -90,7 +96,7 @@ class AsyncFFmpegWriter:
         `clock` is the SIMULATION timestamp in synchronous mode and the wall
         clock otherwise (see EgoVideoRecorder._use_sim_clock). In sync mode the
         server renders every fixed tick before returning, so with
-        sensor_tick == fixed_delta_seconds and fps == 1/fixed_delta_seconds
+        sensor_tick 0 (every tick) and fps == 1/fixed_delta_seconds
         `due` advances exactly one per delivered frame and the duplicate path
         below never runs — every output frame is a real, distinct render and
         playback duration equals simulated duration.
@@ -113,6 +119,7 @@ class AsyncFFmpegWriter:
         while self._frames_emitted < due - 1 and self._last_raw is not None:
             self.write(self._last_raw)
             self._frames_emitted += 1
+            self.n_padded += 1
         self.write(raw)
         self._frames_emitted += 1
         self._last_raw = raw
@@ -150,8 +157,37 @@ class AsyncFFmpegWriter:
             pass
 
 
+# Bench2Drive's six-camera rig, copied exactly from Bench2DriveZoo
+# team_code/uniad_b2d_agent.py sensors() (also B2D_CAMERA_CONFIGS in
+# yungloon's safebench/agent/vla_base.py). CARLA ego frame: x forward,
+# y right, z up; yaw in degrees, positive = clockwise seen from above.
+# roll = pitch = 0 for all six. B2D's README notes the CAM_BACK extrinsic is
+# "wrong" relative to its calibration matrices but was kept for consistency
+# with published results — it is reproduced as-is here on purpose.
+B2D_WIDTH = 1600
+B2D_HEIGHT = 900
+B2D_CAMERAS = (
+    # id,              x,     y,     z,    yaw,   fov
+    ("CAM_FRONT",       0.80,  0.00, 1.60,    0.0,  70),
+    ("CAM_FRONT_LEFT",  0.27, -0.55, 1.60,  -55.0,  70),
+    ("CAM_FRONT_RIGHT", 0.27,  0.55, 1.60,   55.0,  70),
+    ("CAM_BACK",       -2.00,  0.00, 1.60,  180.0, 110),
+    ("CAM_BACK_LEFT",  -0.32, -0.55, 1.60, -110.0,  70),
+    ("CAM_BACK_RIGHT", -0.32,  0.55, 1.60,  110.0,  70),
+)
+B2D_VIEWS = tuple(c[0] for c in B2D_CAMERAS)
+ALL_VIEWS = B2D_VIEWS + ("THD", "BEV")
+
+
 class EgoVideoRecorder:
-    """Records FPV (attached) and BEV (top-down follow) to MP4 via ffmpeg."""
+    """
+    Records the six Bench2Drive cameras plus THD (chase) and BEV (top-down)
+    to one MP4 each via ffmpeg.
+
+    The BEV camera is not attached to the ego (attaching would rotate it with
+    the ego's heading; ours stays north-up), so the caller must move it every
+    simulation tick via update_bev(snapshot) — see that method.
+    """
 
     def __init__(
         self,
@@ -172,6 +208,8 @@ class EgoVideoRecorder:
         self._outdir = outdir
         self._prefix = prefix
         self._fps = fps
+        # width/height/fov 110 apply to THD and BEV only; the B2D cameras
+        # always use B2D's own 1600x900 and per-camera FOV.
         self._width = width
         self._height = height
         self._bev_height = bev_height
@@ -186,6 +224,10 @@ class EgoVideoRecorder:
         # Set in start(): true when the world is synchronous, which makes the
         # simulation timestamp a sound pacing clock (see AsyncFFmpegWriter.submit).
         self._use_sim_clock = False
+        # BEV centring diagnostic: frame -> (x, y) of the BEV camera as
+        # rendered (from the image) and of the ego (from tick snapshots).
+        self._bev_cam_xy: Dict[int, tuple] = {}
+        self._ego_xy: Dict[int, tuple] = {}
 
     @property
     def active(self) -> bool:
@@ -197,6 +239,35 @@ class EgoVideoRecorder:
             self.scene_dir,
             f"{self._prefix}__{self._map_name}__{view}__{self._timestamp}.mp4",
         )
+
+    def _bev_transform(self, loc: Any) -> Any:
+        return self._carla.Transform(
+            self._carla.Location(loc.x, loc.y, loc.z + self._bev_height),
+            self._carla.Rotation(pitch=-90),
+        )
+
+    def _camera_specs(self):
+        """(view, transform, width, height, fov, attach_to_ego) for every camera."""
+        C = self._carla
+        specs = [
+            (
+                cid,
+                C.Transform(C.Location(x=x, y=y, z=z), C.Rotation(roll=0.0, pitch=0.0, yaw=yaw)),
+                B2D_WIDTH, B2D_HEIGHT, fov, True,
+            )
+            for cid, x, y, z, yaw, fov in B2D_CAMERAS
+        ]
+        specs.append((
+            "THD",
+            C.Transform(C.Location(-6.0, 0.0, 3.0), C.Rotation(pitch=-12.0)),
+            self._width, self._height, 110, True,
+        ))
+        specs.append((
+            "BEV",
+            self._bev_transform(self._ego.get_transform().location),
+            self._width, self._height, 110, False,
+        ))
+        return specs
 
     def start(self) -> str:
         if self._active:
@@ -213,21 +284,19 @@ class EgoVideoRecorder:
         self._timestamp = timestamp
         self.scene_dir = scene_dir
 
-        rel_fpv = self._carla.Transform(
-            self._carla.Location(1.6, -0.25, 1.35),
-            self._carla.Rotation(pitch=-5),
-        )
-
         # In synchronous mode, capture exactly one frame per simulation tick.
         # A sensor_tick that is not a multiple of fixed_delta_seconds makes the
         # camera fire on some ticks and not others (1/15 s against a 1/20 s tick
         # fires every 2nd tick = 10 Hz), which the pacing logic then has to pad
         # back up to the requested fps with duplicates. Matching the two removes
-        # the mismatch instead of papering over it.
+        # the mismatch instead of papering over it. sensor_tick 0 is CARLA's
+        # "every tick": a sensor_tick equal to fixed_delta_seconds goes through
+        # float accumulation server-side and measurably skipped 1-3 ticks per
+        # ~1100-frame run (each then padded with a duplicate).
         settings = self._world.get_settings()
         sensor_tick = 1.0 / self._fps
         if getattr(settings, "synchronous_mode", False) and settings.fixed_delta_seconds:
-            sensor_tick = settings.fixed_delta_seconds
+            sensor_tick = 0.0
             self._fps = int(round(1.0 / settings.fixed_delta_seconds))
             self._use_sim_clock = True
             print(f"[RECORD] sync mode: {self._fps} fps, one frame per "
@@ -237,11 +306,7 @@ class EgoVideoRecorder:
                   f"rate depends on render load, gaps padded with duplicate frames",
                   flush=True)
 
-        bp = self._world.get_blueprint_library().find("sensor.camera.rgb")
-        bp.set_attribute("image_size_x", str(self._width))
-        bp.set_attribute("image_size_y", str(self._height))
-        bp.set_attribute("sensor_tick", str(sensor_tick))
-        bp.set_attribute("fov", "110")
+        lib = self._world.get_blueprint_library()
 
         def on_image(img: Any, view: str) -> None:
             now = time.monotonic()
@@ -252,65 +317,80 @@ class EgoVideoRecorder:
             if stats["first_wall"] is None:
                 stats["first_wall"] = now
                 stats["first_sim"] = img.timestamp
+            if view == "BEV":
+                loc = img.transform.location
+                self._bev_cam_xy[img.frame] = (loc.x, loc.y)
             writer = self._writers.get(view)
             if writer is not None:
                 writer.submit(img.raw_data, img.timestamp if self._use_sim_clock else now)
 
-        def spawn_cam(view: str, tf: Any, attach_to: Any = None) -> None:
+        for view, tf, w, h, fov, attached in self._camera_specs():
+            bp = lib.find("sensor.camera.rgb")
+            bp.set_attribute("image_size_x", str(w))
+            bp.set_attribute("image_size_y", str(h))
+            bp.set_attribute("fov", str(fov))
+            bp.set_attribute("sensor_tick", str(sensor_tick))
             self._capture_stats[view] = {
                 "n": 0, "first_wall": None, "last_wall": None,
                 "first_sim": None, "last_sim": None,
             }
-            self._writers[view] = AsyncFFmpegWriter(
-                self._outpath(view), self._width, self._height, self._fps
-            )
-            if attach_to is None:
-                cam = self._world.spawn_actor(bp, tf)
+            self._writers[view] = AsyncFFmpegWriter(self._outpath(view), w, h, self._fps)
+            if attached:
+                cam = self._world.spawn_actor(bp, tf, attach_to=self._ego)
             else:
-                cam = self._world.spawn_actor(bp, tf, attach_to=attach_to)
+                cam = self._world.spawn_actor(bp, tf)
             cam.listen(lambda img, v=view: on_image(img, v))
             self._cams[view] = cam
 
-        ego_tf = self._ego.get_transform()
-        spawn_cam("FPV", rel_fpv, attach_to=self._ego)
-        spawn_cam(
-            "THD",
-            self._carla.Transform(
-                self._carla.Location(-6.0, 0.0, 3.0),
-                self._carla.Rotation(pitch=-12.0),
-            ),
-            attach_to=self._ego,
-        )
-        spawn_cam(
-            "BEV",
-            self._carla.Transform(
-                self._carla.Location(
-                    ego_tf.location.x,
-                    ego_tf.location.y,
-                    ego_tf.location.z + self._bev_height,
-                ),
-                self._carla.Rotation(pitch=-90),
-            ),
-        )
-
         self._active = True
-        print(f"[RECORD] started -> {scene_dir}", flush=True)
+        print(f"[RECORD] started {len(self._cams)} cameras ({', '.join(self._cams)}) "
+              f"-> {scene_dir}", flush=True)
         return scene_dir
 
-    def update_bev(self) -> None:
+    def update_bev(self, snapshot: Any = None) -> None:
+        """
+        Move the (unattached) BEV camera over the ego.
+
+        Call it once per simulation tick with that tick's WorldSnapshot (from
+        world.wait_for_tick()). A transform set now is rendered on the NEXT
+        tick, so the camera is placed where the ego will be then — its
+        snapshot position plus velocity * delta_seconds — which keeps the ego
+        centred instead of trailing one tick behind. Reading the pose from the
+        snapshot costs no RPC.
+
+        Called without a snapshot it falls back to querying the ego's current
+        transform (one RPC), with no lead.
+        """
         if not self._active or "BEV" not in self._cams:
             return
-        tf = self._ego.get_transform()
-        self._cams["BEV"].set_transform(
-            self._carla.Transform(
-                self._carla.Location(
-                    tf.location.x,
-                    tf.location.y,
-                    tf.location.z + self._bev_height,
-                ),
-                self._carla.Rotation(pitch=-90),
-            )
-        )
+        if snapshot is None:
+            self._cams["BEV"].set_transform(self._bev_transform(self._ego.get_transform().location))
+            return
+        ego = snapshot.find(self._ego.id)
+        if ego is None:
+            return
+        loc = ego.get_transform().location
+        self._ego_xy[snapshot.frame] = (loc.x, loc.y)
+        vel = ego.get_velocity()
+        dt = snapshot.timestamp.delta_seconds
+        lead = self._carla.Location(loc.x + vel.x * dt, loc.y + vel.y * dt, loc.z + vel.z * dt)
+        self._cams["BEV"].set_transform(self._bev_transform(lead))
+
+    def _report(self) -> None:
+        for view, st in self._capture_stats.items():
+            w = self._writers.get(view)
+            span = (st["last_sim"] - st["first_sim"]) if st["first_sim"] is not None else 0.0
+            print(f"[RECORD] {view:16s} received={st['n']:5d}  padded={w.n_padded if w else '?':>4}  "
+                  f"sim_span={span:6.2f}s", flush=True)
+        offs = [
+            ((cx - self._ego_xy[f][0]) ** 2 + (cy - self._ego_xy[f][1]) ** 2) ** 0.5
+            for f, (cx, cy) in self._bev_cam_xy.items() if f in self._ego_xy
+        ]
+        if offs:
+            offs.sort()
+            print(f"[RECORD] BEV centring over {len(offs)} frames: camera-vs-ego offset "
+                  f"median={offs[len(offs) // 2]:.3f} m  p95={offs[int(len(offs) * 0.95)]:.3f} m  "
+                  f"max={offs[-1]:.3f} m", flush=True)
 
     def stop(self) -> None:
         if not self._active and not self._cams and not self._writers:
@@ -329,6 +409,10 @@ class EgoVideoRecorder:
                 writer.close()
             except Exception:
                 pass
+        try:
+            self._report()
+        except Exception as exc:  # diagnostics must never break saving
+            print(f"[RECORD] stats unavailable: {exc}", flush=True)
         self._writers.clear()
 
         if self._active and self.scene_dir:

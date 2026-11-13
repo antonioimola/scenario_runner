@@ -2,7 +2,8 @@
 """
 run_selfref_video_test.py — Run a self-referencing SpeedAction/LaneChangeAction
 .xosc test scenario in CARLA via this repo's own scenario_runner.py, and record
-FPV/THD/BEV video of the ego ("hero") vehicle via osc_ego_recorder.EgoVideoRecorder.
+video of the ego ("hero") vehicle via osc_ego_recorder.EgoVideoRecorder: the six
+Bench2Drive cameras (CAM_FRONT ... CAM_BACK_RIGHT) plus THD and BEV, one MP4 each.
 
 This is Antonio's own copy (SCENARIO_RUNNER_ROOT below points at this fork, not
 yungloon's scenario_runner-0.9.15) so it can be patched without touching another
@@ -188,14 +189,23 @@ def main():
               f"wall_elapsed={time.time() - proc_started:.2f}s")
         recorder = EgoVideoRecorder(carla, world, hero, str(outdir), prefix)
         scene_dir = recorder.start()
-        print(f"[run_selfref_video_test] recording FPV/THD/BEV -> {scene_dir}")
+        print(f"[run_selfref_video_test] recording B2D 6-cam + THD + BEV -> {scene_dir}")
 
+        # Move the BEV camera once per simulation TICK, never on a wall-clock
+        # sleep: the sim runs faster than real time, so a 0.1 s poll re-centres
+        # only every 3-4 ticks and the BEV shows a frozen background, then a
+        # jump. wait_for_tick() only listens for the tick scenario_runner
+        # drives, so it works in sync and async mode alike; the timeout lets
+        # the loop notice scenario_runner exiting.
         while proc.poll() is None:
             try:
-                recorder.update_bev()
+                snapshot = world.wait_for_tick(1.0)
+            except RuntimeError:
+                continue  # no tick within 1 s (loading, or the run is ending)
+            try:
+                recorder.update_bev(snapshot)
             except RuntimeError:
                 break
-            time.sleep(0.1)
 
         returncode = proc.wait(timeout=30)
         print(f"[run_selfref_video_test] scenario_runner exited with code {returncode}")

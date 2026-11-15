@@ -61,6 +61,15 @@ OBSTACLE_PATH_LENGTH = 40.0
 # Inactive above ~5 m/s.
 MAX_ALIGN_TIME_S = 1.0
 
+# Traffic lights are looked for along the plan, so a car stops before the line instead of
+# reacting only once it is in the 1 m trigger box (from ~10 m/s it used to leave the box and run the red).
+LIGHT_STOP_BEFORE_M = 1.0  # nose to stop waypoint; the box starts 0.5 m before it
+LIGHT_YELLOW_DECEL = 3.0  # a yellow that needs more than this is driven through
+LIGHT_GO_SPEED = 3.0  # slower than this a car always stops
+LIGHT_LOOK_EXTRA_M = 15.0
+LIGHT_HEADING_TOL = math.radians(60)
+LIGHT_SAME_LEVEL_M = 3.0
+
 
 class SimpleVehicleControl(BasicControl):
 
@@ -150,6 +159,7 @@ class SimpleVehicleControl(BasicControl):
         self._visualizer = None
 
         self._brake_lights_active = False
+        self._light_decisions = {}
 
         if args and 'consider_obstacles' in args and strtobool(args['consider_obstacles']):
             self._consider_obstacles = strtobool(args['consider_obstacles'])
@@ -336,6 +346,74 @@ class SimpleVehicleControl(BasicControl):
                     return True
         return False
 
+    _stop_lines = {}
+
+    @classmethod
+    def _all_stop_lines(cls):
+        """[(light, x, y, z, ux, uy, half lane width)] of every stop waypoint, once per world."""
+        world = CarlaDataProvider.get_world()
+        if world.id not in cls._stop_lines:
+            out = []
+            for tl in world.get_actors().filter('traffic.traffic_light'):
+                for wp in tl.get_stop_waypoints():
+                    loc, yaw = wp.transform.location, math.radians(wp.transform.rotation.yaw)
+                    out.append((tl, loc.x, loc.y, loc.z, math.cos(yaw), math.sin(yaw), wp.lane_width / 2.0))
+            cls._stop_lines = {world.id: out}
+        return cls._stop_lines[world.id]
+
+    def _light_ahead(self, look):
+        """(light, metres from the nose to its stop waypoint along the plan) of the first one within look."""
+        plan = self._waypoints or self._generated_waypoint_list
+        loc = self._actor.get_location()
+        near = [s for s in self._all_stop_lines()
+                if abs(s[3] - loc.z) < LIGHT_SAME_LEVEL_M and math.hypot(s[1] - loc.x, s[2] - loc.y) < look]
+        if not plan or not near:
+            return None
+        ax, ay, arc, best = loc.x, loc.y, 0.0, None
+        for wp in plan:
+            bx, by = wp.location.x, wp.location.y
+            seg = math.hypot(bx - ax, by - ay)
+            if seg > 1e-3:
+                ux, uy = (bx - ax) / seg, (by - ay) / seg
+                for tl, sx, sy, _sz, hx, hy, half in near:
+                    u = (sx - ax) * ux + (sy - ay) * uy
+                    if (0.0 <= u <= seg and abs(-(sx - ax) * uy + (sy - ay) * ux) <= half and
+                            math.acos(max(-1.0, min(1.0, ux * hx + uy * hy))) <= LIGHT_HEADING_TOL and
+                            (best is None or arc + u < best[1])):
+                        best = (tl, arc + u)
+            if best or arc > look:
+                break
+            arc += seg
+            ax, ay = bx, by
+        return best and (best[0], best[1] - self._actor.bounding_box.extent.x)
+
+    def _traffic_light_speed(self, target_speed, speed):
+        """Cap the speed to stop before a red (or a yellow it can still stop for) on the plan."""
+        for key in [k for k, (tl, _d) in self._light_decisions.items()
+                    if tl.get_state() not in (carla.TrafficLightState.Red, carla.TrafficLightState.Yellow)]:
+            del self._light_decisions[key]
+        decel = FOLLOW_DECEL_FACTOR * (self._max_deceleration or DEFAULT_FOLLOW_DECELERATION)
+        hit = self._light_ahead(speed * speed / (2.0 * decel) + LIGHT_LOOK_EXTRA_M)
+        if hit is None:
+            tl = self._actor.get_traffic_light() if self._actor.is_at_traffic_light() else None
+            go = tl is not None and self._light_decisions.get(tl.id, (None, ''))[1] == 'go'
+            if tl is not None and tl.get_state() == carla.TrafficLightState.Red and not go:
+                return 0.0
+            return target_speed
+        tl, nose = hit
+        state = tl.get_state()
+        if state not in (carla.TrafficLightState.Red, carla.TrafficLightState.Yellow):
+            return target_speed
+        gap = nose - LIGHT_STOP_BEFORE_M
+        if tl.id not in self._light_decisions:
+            need = speed * speed / (2.0 * gap) if gap > 0 else float('inf')
+            limit = (LIGHT_YELLOW_DECEL if state == carla.TrafficLightState.Yellow
+                     else self._max_deceleration or DEFAULT_FOLLOW_DECELERATION)
+            self._light_decisions[tl.id] = (tl, 'go' if speed > LIGHT_GO_SPEED and need > limit else 'stop')
+        if self._light_decisions[tl.id][1] == 'go':
+            return target_speed
+        return min(target_speed, math.sqrt(2.0 * decel * max(gap, 0.0)))
+
     def _set_new_velocity(self, next_location):
         """
         Calculate and set the new actor veloctiy given the current actor
@@ -400,9 +478,7 @@ class SimpleVehicleControl(BasicControl):
                     target_speed = min(target_speed, current_speed_other * taper)
 
         if self._consider_traffic_lights:
-            if (self._actor.is_at_traffic_light() and
-                    self._actor.get_traffic_light_state() == carla.TrafficLightState.Red):
-                target_speed = 0
+            target_speed = self._traffic_light_speed(target_speed, current_speed)
 
         # The rate limits below are applied against the previously commanded speed, not against
         # the measured one. This controller writes velocity straight into the physics engine and

@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-SCENARIO_RUNNER_ROOT = "/home/dellpro2/Antonio/scenario_runner"
+SCENARIO_RUNNER_ROOT = str(Path(__file__).resolve().parents[1])
 
 try:
     import carla
